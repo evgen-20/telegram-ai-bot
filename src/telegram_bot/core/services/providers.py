@@ -206,14 +206,44 @@ def extend_agent_env_allowlist(names: set[str]) -> None:
     _CODEX_ENV_ALLOWLIST.update(names)
 
 
+def _claude_oauth_token_env() -> dict[str, str]:
+    """Read the long-lived ``claude setup-token`` token from its file, if any.
+
+    The token lives in a 0600 file rather than in the service environment so
+    it reaches Claude processes only and never leaks into Codex or tmux.
+    """
+    configured = os.getenv("CLAUDE_OAUTH_TOKEN_FILE")
+    path = Path(configured).expanduser() if configured else Path.home() / ".claude" / "oauth-token"
+    try:
+        token = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return {}
+    return {"CLAUDE_CODE_OAUTH_TOKEN": token} if token else {}
+
+
+def _is_claude_binary(binary: str | Path) -> bool:
+    if Path(binary).name == "claude":
+        return True
+    try:
+        return Path(binary) == Path(claude_binary())
+    except RuntimeError:
+        return False
+
+
 def agent_process_env(
     *,
     binary: str | Path | None = None,
     base_env: dict[str, str] | None = None,
 ) -> dict[str, str]:
-    """Build the non-secret environment shared by bot-launched agents."""
+    """Build the non-secret environment shared by bot-launched agents.
+
+    Claude processes additionally get ``CLAUDE_CODE_OAUTH_TOKEN`` from the
+    token file (see ``_claude_oauth_token_env``).
+    """
     source = os.environ if base_env is None else base_env
     env = {key: value for key, value in source.items() if key in _CODEX_ENV_ALLOWLIST}
+    if binary is not None and _is_claude_binary(binary):
+        env.update(_claude_oauth_token_env())
     if binary is not None:
         bin_dir = Path(binary).expanduser().parent
         current_path = env.get("PATH", os.defpath)
