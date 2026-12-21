@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from typing import Any
 
 from deepgram import AsyncDeepgramClient
@@ -17,6 +18,17 @@ _TRANSCRIPTION_TIMEOUT_SEC = 30
 # model drops the terms it cannot spell in Cyrillic. `multi` enables Nova-3
 # code-switching; the keyterms bias recognition toward names this bot hears daily.
 _VOICE_LANGUAGE = "multi"
+# `multi` auto-detects among ~55 languages and sometimes mislabels short Russian
+# phrases as Belarusian, Hebrew or Persian. Hints bias detection toward the
+# expected pair; anything outside it triggers a Russian-only retry.
+_VOICE_LANGUAGE_HINTS = ["ru", "en"]
+_FALLBACK_LANGUAGE = "ru"
+# Letters that never appear in Russian or English text: non-Russian Cyrillic
+# (Belarusian/Ukrainian) plus any script other than Cyrillic and Latin.
+_FOREIGN_LETTERS = re.compile(
+    r"[\u0456\u0457\u0454\u0491\u045E\u0406\u0407\u0404\u0490\u040E]"  # be/uk-only letters
+    r"|[^\W\d_\u0000-\u024F\u0400-\u04FF]"  # letters outside Latin and Cyrillic
+)
 _KEYTERMS = [
     "Antigravity",
     "Gemini",
@@ -61,14 +73,40 @@ class Transcriber:
         """
         if not self._enabled or self._client is None:
             raise TranscriptionError("Deepgram API key not configured")
+        transcript, languages = await self._transcribe_voice(audio_data, multilingual=True)
+        if _is_foreign(transcript, languages):
+            logger.info(
+                "Transcription detected unexpected languages %s, retrying with %s",
+                languages,
+                _FALLBACK_LANGUAGE,
+            )
+            transcript, _ = await self._transcribe_voice(audio_data, multilingual=False)
+        logger.info("Transcription done, length=%d chars", len(transcript))
+        return transcript
+
+    async def _transcribe_voice(
+        self, audio_data: bytes, *, multilingual: bool
+    ) -> tuple[str, list[str]]:
+        """Run one Deepgram request; return the transcript and detected languages."""
+        assert self._client is not None
+        extra: dict[str, Any] = (
+            {
+                "request_options": {
+                    "additional_query_parameters": {"language_hint": _VOICE_LANGUAGE_HINTS}
+                }
+            }
+            if multilingual
+            else {}
+        )
         try:
             response = await asyncio.wait_for(
                 self._client.listen.v1.media.transcribe_file(
                     request=audio_data,
                     model="nova-3",
-                    language=_VOICE_LANGUAGE,
+                    language=_VOICE_LANGUAGE if multilingual else _FALLBACK_LANGUAGE,
                     keyterm=_KEYTERMS,
                     smart_format=True,
+                    **extra,
                 ),
                 timeout=_TRANSCRIPTION_TIMEOUT_SEC,
             )
@@ -81,12 +119,13 @@ class Transcriber:
 
         channels = response.results.channels
         if not channels or not channels[0].alternatives:
-            logger.info("Transcription done, empty response (silence or corrupted audio)")
-            return ""
+            logger.info("Transcription empty response (silence or corrupted audio)")
+            return "", []
 
-        transcript: str = channels[0].alternatives[0].transcript
-        logger.info("Transcription done, length=%d chars", len(transcript))
-        return transcript
+        alternative = channels[0].alternatives[0]
+        transcript: str = alternative.transcript or ""
+        languages = [str(lang) for lang in (getattr(alternative, "languages", None) or [])]
+        return transcript, languages
 
     async def transcribe_meeting(
         self, audio_data: bytes, language: str = "ru"
@@ -138,3 +177,11 @@ class Transcriber:
             )
         logger.info("Meeting transcription done: %d segments", len(segments))
         return segments
+
+
+def _is_foreign(transcript: str, languages: list[str]) -> bool:
+    """Return True when a multilingual transcript strays outside Russian/English."""
+    allowed = set(_VOICE_LANGUAGE_HINTS)
+    if any(lang.split("-")[0].lower() not in allowed for lang in languages):
+        return True
+    return bool(_FOREIGN_LETTERS.search(transcript))
