@@ -450,6 +450,14 @@ def _is_native_command_envelope(content: str) -> bool:
 def _is_top_level_user(data: dict[str, Any]) -> bool:
     if data.get("type") != "user":
         return False
+    # Claude Code also writes rows it injects itself as `user`: skill bodies
+    # loaded by the Skill tool (`isMeta`, `sourceToolUseID`) and the summary
+    # that replaces history after compaction (`isCompactSummary`). Treating
+    # them as a new prompt closed the running turn with a bogus "no text" notice.
+    if data.get("isMeta") is True or data.get("isCompactSummary") is True:
+        return False
+    if data.get("sourceToolUseID"):
+        return False
     message = data.get("message")
     if not isinstance(message, dict):
         return False
