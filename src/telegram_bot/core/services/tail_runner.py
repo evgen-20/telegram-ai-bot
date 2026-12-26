@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+from telegram_bot.core.messages import t
 from telegram_bot.core.services.antigravity import AntigravityTranscriptParser
 from telegram_bot.core.services.claude import StreamEvent
 from telegram_bot.core.services.providers import CodexTranscriptParser
@@ -60,6 +61,21 @@ CLAUDE_TERMINAL_SETTLE_SEC = 0.5  # merge same-request terminal fragments across
 OnEventCallable = Callable[[StreamEvent], Awaitable[bool | None] | bool | None]
 
 
+def _claude_diagnostics() -> set[str]:
+    """Bot-generated stand-ins for a missing Claude answer (logged for triage)."""
+    return {
+        t(key)
+        for key in (
+            "ui.claude_no_text",
+            "ui.claude_unknown_completion",
+            "ui.claude_stop_sequence_no_text",
+            "ui.claude_limit_no_text",
+            "ui.claude_context_no_text",
+            "ui.claude_refused_no_text",
+        )
+    }
+
+
 @dataclass(frozen=True)
 class _Checkpoint:
     offset: int
@@ -73,7 +89,7 @@ class TailRunner:
     * ``cancel_event`` is set (fast exit, drops pending events)
     * ``tmux_alive`` returns False (tmux session died)
     * ``idle_exit_sec`` elapsed without any new lines (recovery tails)
-    * 6h hard timeout
+    * 6h hard timeout (leaves an open Claude turn for the next tail)
 
     The tail loop parses jsonl on disk and enqueues StreamEvents; a separate
     sender task invokes ``on_event`` for each queued event. This isolation
@@ -148,6 +164,7 @@ class TailRunner:
 
         session_name = self._session_name()
         sender_task = asyncio.create_task(self._sender_loop())
+        timed_out = False
 
         if not await self._wait_for_transcript(sender_task):
             return self._result_text, self._session_id
@@ -161,6 +178,7 @@ class TailRunner:
 
                 if time.monotonic() > deadline:
                     logger.warning("Tmux tail timed out after %ds", TAIL_TIMEOUT)
+                    timed_out = True
                     break
 
                 now = time.monotonic()
@@ -201,7 +219,15 @@ class TailRunner:
             # A confirmed transport stop is the only safe fallback boundary
             # for an ambiguous Claude completion. Explicit cancellation is a
             # user action, so it must not manufacture a diagnostic answer.
-            if not self._cancel_event.is_set() and isinstance(self._parser, ClaudeTranscriptParser):
+            # The 6h timeout is not a stop either: Claude may still be working
+            # (long agent runs), and the transcript watchdog resumes the tail
+            # from the last checkpoint, so closing the turn here only posted a
+            # bogus "no text answer" notice mid-work.
+            if (
+                not self._cancel_event.is_set()
+                and not timed_out
+                and isinstance(self._parser, ClaudeTranscriptParser)
+            ):
                 for event in self._parser.finish():
                     self._enqueue(event)
                 self._enqueue_pending_claude_checkpoint()
@@ -353,6 +379,14 @@ class TailRunner:
 
     def _enqueue(self, event: StreamEvent) -> None:
         """Hand the event to the sender. Never blocks the tail."""
+        if event.type == "result_message" and event.content in _claude_diagnostics():
+            logger.warning(
+                "Claude turn closed with a diagnostic notice channel=%s session=%s offset=%d: %s",
+                self._channel_key,
+                self._session_name(),
+                self._read_offset,
+                event.content,
+            )
         self._event_queue.put_nowait(event)
         qsize = self._event_queue.qsize()
         if qsize > EVENT_QUEUE_BACKLOG_WARN and not self._backlog_warned:
